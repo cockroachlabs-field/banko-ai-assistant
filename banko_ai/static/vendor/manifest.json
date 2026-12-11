@@ -29,10 +29,10 @@
   },
   {
     "name": "dompurify",
-    "version": "3.4.17",
+    "version": "3.5.1",
     "file": "vendor/purify.min.js",
     "license": "MPL-2.0 OR Apache-2.0",
-    "sha256": "1bb973289c6a99e511f9209b4159384a6020ead799eca059f065cf213b28e1f3"
+    "sha256": "e2b2eb392a362df483ef5e198d55357c566c9e201091e05d84bd60547edd2f35"
   },
   {
     "name": "inter",

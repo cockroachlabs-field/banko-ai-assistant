@@ -31,9 +31,10 @@ def _v(text):
 
 
 def test_versions_meet_the_floors():
-    """Nothing older than the releases OSV showed clean on 2026-10-13."""
+    """Nothing older than the releases OSV showed clean on 2026-10-13, and
+    DOMPurify from 3.5.0: two advisories of December 2026 are fixed there."""
     versions = {e["name"]: _v(e["version"]) for e in _entries()}
-    assert versions["dompurify"] >= (3, 4, 17)
+    assert versions["dompurify"] >= (3, 5, 0)
     assert (3, 17, 4) <= versions["alpinejs"] < (4,)
     assert (4, 8, 4) <= versions["socket.io-client"] < (5,)
     assert versions["marked"] >= (18, 1, 1)
