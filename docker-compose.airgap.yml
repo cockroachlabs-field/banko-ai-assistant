@@ -45,7 +45,9 @@ services:
   # is not already there. Online, the first `up` self-preloads; offline
   # with the model cached it exits clean without touching the network;
   # offline without the model it fails loudly instead of letting the app
-  # come up brokenly.
+  # come up brokenly. A started container is not yet a listening daemon,
+  # so it asks until the daemon answers: a list that failed is no sign
+  # that the model is missing.
   ollama-init:
     image: ollama/ollama:${OLLAMA_VERSION:-latest}
     container_name: banko-airgap-ollama-init
@@ -58,6 +60,15 @@ services:
     command:
       - |
         model="${OLLAMA_MODEL:-granite3.3:8b}"
+        tries=0
+        until ollama list >/dev/null 2>&1; do
+          tries=$$((tries + 1))
+          if [ "$$tries" -ge 60 ]; then
+            echo "the ollama daemon did not answer within 60 seconds"
+            exit 1
+          fi
+          sleep 1
+        done
         if ollama list | grep -q "$$model"; then
           echo "$$model already cached, nothing to pull"
         else

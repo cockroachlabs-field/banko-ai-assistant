@@ -182,7 +182,7 @@ These come from prior development pain (mostly from droid sessions Feb-Apr 2026)
 
 See `memory/project_airgap_first_class.md` — airgap is not optional, it is a first-class deployment target. Any new code must work in all three modes.
 
-Airgap status as of late July 2026: fully working. `AI_SERVICE=ollama` is a first-class provider (dynamic model discovery from the daemon, granite3.3:8b default), `OPENAI_BASE_URL` points the OpenAI provider at any compatible endpoint, and `docker-compose.airgap.yml` plus `scripts/airgap/preload-models.sh` run the whole stack offline.
+Airgap status as of late July 2026: fully working. `AI_SERVICE=ollama` is a first-class provider (dynamic model discovery from the daemon, granite3.3:8b default), `OPENAI_BASE_URL` points the OpenAI provider at any compatible endpoint, and `docker-compose.airgap.yml` plus `scripts/airgap/preload-models.sh` run the whole stack offline. Both ask the Ollama daemon until it answers before they decide anything: a started container is not yet a listening daemon, and the one-shot `ollama-init` once ran 20 ms too early, read the failed `ollama list` as a missing model and tried to pull, which with no network stopped the stack although the model was in its volume (`tests/test_airgap_stack.py`). Boot-test that file with the network closed (`internal: true`), and with a daemon made to start late.
 
 ## Running locally
 
