@@ -16,7 +16,7 @@ import pytest
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts" / "coach" / "cdc-demo"
 CDC = "cdc-demo_default"
-NODE_IMAGE = "cockroachdb/cockroach:v26.4.1"
+NODE_IMAGE = "cockroachdb/cockroach:v26.4.2"
 DEBEZIUM = "3.7.1.Final"            # the Connect image and the connector plugin, by default
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -302,8 +302,8 @@ def test_a_running_connect_is_restarted_when_its_plugin_changed(tmp_path):
     assert code == 0 and "restart" not in [c[0] for c in changes]     # nothing changed: nothing restarted
 
 
-def test_a_single_node_started_here_is_cockroachdb_26_4_1():
+def test_a_single_node_started_here_is_cockroachdb_26_4_2():
     root = SCRIPT_DIR.parents[2]
     for compose in ("docker-compose.yml", "docker-compose.airgap.yml"):
-        assert "cockroachdb/cockroach:${COCKROACHDB_VERSION:-v26.4.1}" in (root / compose).read_text(), compose
-    assert "cockroachdb/cockroach:v26.4.1" in (root / "docs" / "DOCKER.md").read_text()
+        assert "cockroachdb/cockroach:${COCKROACHDB_VERSION:-v26.4.2}" in (root / compose).read_text(), compose
+    assert "cockroachdb/cockroach:v26.4.2" in (root / "docs" / "DOCKER.md").read_text()

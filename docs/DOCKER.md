@@ -106,7 +106,7 @@ docker pull virag/banko-ai-assistant:latest
 docker run -d \
   --name cockroachdb \
   -p 26257:26257 -p 8080:8080 \
-  cockroachdb/cockroach:v26.4.1 \
+  cockroachdb/cockroach:v26.4.2 \
   start-single-node --insecure
 
 # Wait for CockroachDB to be ready

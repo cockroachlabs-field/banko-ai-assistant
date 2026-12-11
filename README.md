@@ -248,6 +248,8 @@ app's state. Routes and examples are in [`docs/API.md`](https://github.com/cockr
   similar question was enough; `CACHE_MATCH=similar`, or the choice on the
   Settings page, allows that again for the first question of a
   conversation. Answers cached by 2.0.0 are not replayed.
+- The compose files start CockroachDB v26.4.2; `COCKROACHDB_VERSION` picks
+  another.
 
 ## Upgrading from 1.3
 

@@ -6,7 +6,7 @@
 
 services:
   cockroachdb:
-    image: cockroachdb/cockroach:${COCKROACHDB_VERSION:-v26.4.1}
+    image: cockroachdb/cockroach:${COCKROACHDB_VERSION:-v26.4.2}
     container_name: banko-airgap-cockroachdb
     hostname: cockroachdb
     ports:
