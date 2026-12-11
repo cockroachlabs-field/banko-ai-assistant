@@ -16,6 +16,19 @@ COMPOSE="docker compose -f docker-compose.airgap.yml"
 # The ollama daemon has to run to pull into the ollama-models volume;
 # --no-deps keeps it to just that one container, and it is stopped below.
 $COMPOSE up -d --no-deps ollama
+# A started container is not yet a listening daemon: ask until it answers.
+answered=""
+for _ in $(seq 1 60); do
+    if $COMPOSE exec -T ollama ollama list >/dev/null 2>&1; then
+        answered=yes
+        break
+    fi
+    sleep 1
+done
+if [ -z "$answered" ]; then
+    echo "The ollama daemon did not answer within 60 seconds." >&2
+    exit 1
+fi
 echo "Pulling ${MODEL} into the ollama-models volume..."
 $COMPOSE exec ollama ollama pull "$MODEL"
 $COMPOSE stop ollama
