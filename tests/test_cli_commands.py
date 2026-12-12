@@ -144,3 +144,47 @@ def test_seed_months_needs_users():
 def test_nothing_points_at_the_removed_status_command():
     import inspect
     assert "banko-ai status" not in inspect.getsource(cli)
+
+
+# --- settings the chosen provider cannot run without -----------------------
+# AI_SERVICE=gemini with no GOOGLE_PROJECT_ID, or aws with no credentials,
+# ended every command in a traceback from the settings loader, doctor
+# included, whose whole job is to say what is missing in one line.
+
+def _run_cli(tmp_path, *args, **env):
+    import subprocess
+    import sys
+    clean = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
+             "DATABASE_URL": "postgresql://root@127.0.0.1:1/nothing?sslmode=disable", **env}
+    return subprocess.run([sys.executable, "-m", "banko_ai.cli", *args], env=clean, cwd=tmp_path,
+                          capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.parametrize("command", [("doctor",), ("config",), ("run", "--port", "1"), ("migrate",)])
+@pytest.mark.parametrize("env, says", [
+    ({"AI_SERVICE": "gemini"}, "GOOGLE_PROJECT_ID is required for Gemini service"),
+    ({"AI_SERVICE": "aws"}, "AWS requires either (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY) or AWS_PROFILE"),
+])
+def test_a_missing_setting_is_said_in_one_line(tmp_path, command, env, says):
+    done = _run_cli(tmp_path, *command, **env)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stdout + done.stderr
+    assert done.stderr.strip().splitlines()[-1] == f"banko-ai: {says}"
+
+
+def test_a_secret_key_missing_in_production_is_said_in_one_line(tmp_path):
+    done = _run_cli(tmp_path, "config", AI_SERVICE="ollama", FLASK_ENV="production")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stdout + done.stderr
+    assert done.stderr.strip().splitlines()[-1].startswith("banko-ai: SECRET_KEY must be set in production.")
+
+
+def test_the_module_entry_point_says_it_the_same_way(tmp_path):
+    import subprocess
+    import sys
+    done = subprocess.run([sys.executable, "-m", "banko_ai"], cwd=tmp_path, capture_output=True, text=True, timeout=120,
+                          env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "AI_SERVICE": "gemini",
+                               "DATABASE_URL": "postgresql://root@127.0.0.1:1/nothing?sslmode=disable"})
+    assert done.returncode == 1
+    assert "Traceback" not in done.stdout + done.stderr
+    assert "banko-ai: GOOGLE_PROJECT_ID is required for Gemini service" in done.stderr

@@ -31,6 +31,7 @@ from flask import (
 )
 from flask_socketio import SocketIO
 from sqlalchemy import text
+from sqlalchemy.exc import DataError
 
 from ..ai_providers.display import (
     NEUTRAL_FAILED,
@@ -41,8 +42,8 @@ from ..ai_providers.display import (
     neutral_error,
 )
 from ..ai_providers.factory import AIProviderFactory
-from ..coach.handler import SignalHandler
-from ..coach.signals import SignalParseError, parse_changefeed_envelope
+from ..coach.handler import SignalHandler, handle_until_done
+from ..coach.signals import Signal, SignalParseError, parse_changefeed_envelope
 from ..config.catalog import get_catalog
 from ..config.settings import get_config
 from ..db.engine import NO_SUCH_DATABASE, get_engine, mask_url, missing_database, missing_table
@@ -92,6 +93,9 @@ def bounded_connection_test(provider, seconds: float = PROVIDER_CHECK_SECONDS) -
 
 def create_app() -> Flask:
     """Create and configure the Flask application."""
+    # Before anything of this app can take a signal: what was claimed
+    # earlier than this was claimed by a process that is gone.
+    process_started = time.monotonic()
     # The coach and migration modules narrate what they do (handling
     # signal, nudge delivered, claimed, replayed, regional migration)
     # through the banko.* loggers at INFO. Python drops INFO on the
@@ -662,7 +666,6 @@ def create_app() -> Flask:
         that is the public address: the post never arrived, and the nudge was
         lost without a word. Called on the seeding thread, after that request
         is gone."""
-        from ..coach.signals import Signal
         sig_type, severity, payload = {
             "subscriber": ("recurring_drift", "info",
                            {"subscription": "Netflix", "old_amount": 15.99,
@@ -1306,27 +1309,38 @@ def create_app() -> Flask:
         else:
             app.socketio.emit(event, payload)
 
+    coach_handler_lock = threading.Lock()
+
     def _get_coach_handler() -> SignalHandler:
+        """The app's one coach handler. One, because it keeps what it knows
+        about a signal (how often it was tried, a claim it could not
+        release), and the webhook, the Kafka consumer and the boot replay
+        have to know the same. The last two ask for it in the same moment
+        at boot, and without the lock each built its own."""
         handler = getattr(app, "_coach_handler", None)
         if handler is not None:
             return handler
-        from ..coach.agent import CoachAgent, default_llm_invoker
-        cfg = get_config()
-        db_url = get_database_url()
-        agent = CoachAgent(
-            database_url=db_url,
-            llm_invoker=default_llm_invoker,
-            provider_name=cfg.ai_service,
-            max_steps=cfg.coach_agent_max_steps,
-        )
-        handler = SignalHandler(
-            coach=agent,
-            emitter=type("E", (), {"emit": staticmethod(_socketio_emitter)})(),
-            database_url=db_url,
-            socketio_room_prefix=cfg.coach_socketio_room_prefix,
-        )
-        app._coach_handler = handler
-        return handler
+        with coach_handler_lock:
+            handler = getattr(app, "_coach_handler", None)
+            if handler is not None:
+                return handler
+            from ..coach import agent as coach_agent
+            cfg = get_config()
+            db_url = get_database_url()
+            agent = coach_agent.CoachAgent(
+                database_url=db_url,
+                llm_invoker=coach_agent.default_llm_invoker,
+                provider_name=cfg.ai_service,
+                max_steps=cfg.coach_agent_max_steps,
+            )
+            handler = SignalHandler(
+                coach=agent,
+                emitter=type("E", (), {"emit": staticmethod(_socketio_emitter)})(),
+                database_url=db_url,
+                socketio_room_prefix=cfg.coach_socketio_room_prefix,
+            )
+            app._coach_handler = handler
+            return handler
 
     def _maybe_start_kafka_consumer() -> None:
         """Start the flag-gated Kafka transport in a daemon thread. The
@@ -1389,8 +1403,11 @@ def create_app() -> Flask:
         never eats a welcome nudge."""
         try:
             from ..coach.handler import replay_stranded_signals
+            # Only claims older than this process: the transports are live
+            # by now, and a claim one of them just took is no stranded one.
             n = replay_stranded_signals(_get_coach_handler(),
-                                        config.database_url)
+                                        config.database_url,
+                                        uptime_seconds=time.monotonic() - process_started)
             if n:
                 print(f"🔁 replayed {n} stranded coach signal(s) from "
                       f"before the last restart", flush=True)
@@ -1447,22 +1464,85 @@ def create_app() -> Flask:
             # the signal already exists, so this is a replay.
             return False
 
+    # The signals this process has handed to the coach and that are not
+    # finished, by idempotency key.
+    in_flight: set[str] = set()
+    in_flight_lock = threading.Lock()
+
     def _process_in_background(handler, sig):
         try:
-            handler.handle(sig)
+            # Tried again after a pause: a signal banko raises itself (the
+            # welcome nudge, the Simulate buttons) has no sender to post it
+            # again, and one failed statement used to be the end of it. The
+            # handler rations the tries, and only a database that is away
+            # is waited for.
+            handle_until_done(handler, sig)
         except Exception:
             coach_log.exception("background handler failed",
                                 extra={"signal_id": sig.signal_id})
+        finally:
+            with in_flight_lock:
+                in_flight.discard(sig.idempotency_key)
+
+    def _hand_to_coach(sig) -> None:
+        with in_flight_lock:
+            in_flight.add(sig.idempotency_key)
+        try:
+            app.socketio.start_background_task(_process_in_background, _get_coach_handler(), sig)
+        except BaseException:
+            # No task, so nothing takes the mark off again: left on, every
+            # later post of the signal was answered "replayed".
+            with in_flight_lock:
+                in_flight.discard(sig.idempotency_key)
+            raise
+
+    def _waiting_row(sig):
+        """The signal as the table holds it, when its row was already there
+        and nobody has handled it: a sender that reads spending_signals for
+        such rows and posts them, or a signal posted again after its nudge
+        failed (the handler releases the claim for exactly that). Every row
+        that was already there used to be answered "replayed", so neither
+        ever reached the coach. None when the row is claimed, is gone, is
+        with the coach in this process right now, or is one the coach
+        passes over: one it has given up on, or a load customer's (a sender
+        that posts every unhandled row on every round must not buy two
+        model calls a round for the first, nor a task a round for the
+        second, whose rows stay unclaimed for good). The handler's own
+        claim still decides who writes the nudge. A read that fails is
+        raised: taken as "handled", a row nobody had handled was answered
+        "replayed", and a sender that posts once never sent it again. A
+        row that is no signal the coach can read (edited by hand) is not a
+        failed read: there is nothing to hand on, and raised it was a 503
+        for every post of it, with the signals behind it never reached."""
+        with in_flight_lock:
+            if sig.idempotency_key in in_flight:
+                return None
+        from ..db.engine import get_engine
+        with get_engine(get_database_url()).connect() as conn:
+            row = conn.execute(text(
+                "SELECT signal_id, user_id, signal_type, severity, payload, idempotency_key "
+                "FROM spending_signals WHERE idempotency_key = :k AND consumed_at IS NULL"),
+                {"k": sig.idempotency_key}).fetchone()
+        if row is None:
+            return None
+        try:
+            waiting = Signal.from_dict({"signal_id": str(row[0]), "user_id": str(row[1]), "signal_type": row[2],
+                                        "severity": row[3], "payload": row[4], "idempotency_key": row[5]})
+        except SignalParseError as e:
+            coach_log.warning("the row stored for a posted signal is no signal the coach can read (%s); passed over",
+                              e, extra={"signal_id": str(row[0])})
+            return None
+        return None if _get_coach_handler().passes_over(waiting) else waiting
 
     def _submit_signal(sig) -> bool:
         """The webhook's path for one signal: claim it, then let the real
         coach agent handle it in the background."""
         if not _claim_signal(sig):
             return False
-        app.socketio.start_background_task(_process_in_background, _get_coach_handler(), sig)
+        _hand_to_coach(sig)
         return True
 
-    app.extensions["banko_coach"] = {"submit": _submit_signal}
+    app.extensions["banko_coach"] = {"submit": _submit_signal, "handler": _get_coach_handler}
 
     @app.route("/api/cdc/signals", methods=["POST"])
     def cdc_signals_webhook():
@@ -1473,7 +1553,7 @@ def create_app() -> Flask:
 
         try:
             envelope = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:  # the last: nested too deep to read
             return jsonify({"error": "malformed payload", "detail": str(e)}), 400
 
         try:
@@ -1485,22 +1565,32 @@ def create_app() -> Flask:
             return jsonify({"status": "no_op",
                             "reason": "envelope contained no inserts"}), 200
 
-        handler = _get_coach_handler()
         queued_ids = []
         replayed_ids = []
         for sig in signals:
             try:
-                claimed = _claim_signal(sig)
+                waiting = sig if _claim_signal(sig) else _waiting_row(sig)
+                if waiting is not None:
+                    _hand_to_coach(waiting)
+            except DataError as e:
+                # A value the database will never take: the sender's to fix.
+                coach_log.warning("a posted signal was refused by the database",
+                                  extra={"signal_id": sig.signal_id}, exc_info=True)
+                return jsonify({"error": "invalid signal", "detail": str(getattr(e, "orig", e)),
+                                "signal_id": sig.signal_id}), 400
             except Exception:
-                coach_log.exception("signal claim failed; queuing anyway",
+                # The row could not be written or read, or its task could
+                # not be started: the coach has nothing of it. It used to
+                # be answered 202 (or "replayed") all the same, and the
+                # sender, told so, never sent it again.
+                coach_log.exception("a posted signal could not be taken; answering 503 so it is sent again",
                                     extra={"signal_id": sig.signal_id})
-                claimed = True
-            if not claimed:
-                replayed_ids.append(sig.signal_id)
-                continue
-            app.socketio.start_background_task(
-                _process_in_background, handler, sig)
-            queued_ids.append(sig.signal_id)
+                unavailable = jsonify({"error": "unavailable",
+                                       "detail": "the signal could not be stored; send the envelope again",
+                                       "queued_signal_ids": queued_ids, "replayed_signal_ids": replayed_ids})
+                unavailable.headers["Retry-After"] = "5"
+                return unavailable, 503
+            (replayed_ids if waiting is None else queued_ids).append(sig.signal_id)
 
         if not queued_ids and replayed_ids:
             payload = {"status": "replayed", "replayed": True,
@@ -1743,6 +1833,9 @@ def create_app() -> Flask:
         forget_statuses()
         forget_merchants()     # kept by data version, and the versions start over
         staff.forget()         # the accounts made for staff went with the database: the next visit makes them again
+        coach = getattr(app, "_coach_handler", None)
+        if coach is not None:
+            coach.forget()     # the signals it gave up on, and the claims it held, were the old database's
         with persona_counts_lock:
             persona_counts.clear()
         from ..assistant import checkpoint

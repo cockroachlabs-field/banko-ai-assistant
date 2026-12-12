@@ -28,7 +28,36 @@ def test_user_tables_cover_money_and_assistant_tables_children_first():
             "receipts", "answer_cache", "search_cache", "assistant_actions", "user_data_versions"} <= set(tables)
     assert "users" not in tables
     assert tables.index("ledger_entries") < tables.index("accounts")
-    assert tables.index("coach_nudges") < tables.index("spending_signals")
+
+
+def test_a_nudge_written_while_its_user_is_being_removed_goes_too(monkeypatch):
+    """A nudge may outlive its signal (the reference is ON DELETE SET NULL),
+    so one written between the delete of the nudges and the delete of the
+    signals is not refused: it stayed behind, for an account that was gone.
+    The nudges are gone through once more when the signals are gone, after
+    which none can be written (a nudge for a signal that is not there is
+    refused)."""
+    from banko_ai.services import users
+    uid = make_user("saver")
+    with get_engine().begin() as c:
+        signal = c.execute(text(
+            "INSERT INTO spending_signals (user_id, signal_type, severity, payload, idempotency_key, consumed_at) "
+            "VALUES (CAST(:u AS UUID), 'anomaly', 'warn', '{}', :k, now()) RETURNING signal_id"),
+            {"u": uid, "k": f"deletion-late:{uid}"}).scalar()
+    real, written = users.run_transaction, []
+
+    def a_nudge_lands_before_the_signals_go(fn, **options):
+        statement = str((getattr(fn, "__defaults__", None) or ("",))[0])
+        if "DELETE FROM spending_signals" in statement and not written:
+            with get_engine().begin() as c:
+                c.execute(text("INSERT INTO coach_nudges (signal_id, user_id, message) "
+                               "VALUES (:s, CAST(:u AS UUID), 'written a moment too late')"), {"s": signal, "u": uid})
+            written.append(signal)
+        return real(fn, **options)
+    monkeypatch.setattr(users, "run_transaction", a_nudge_lands_before_the_signals_go)
+    assert delete_users([uid]) == 1
+    assert written, "the test wrote its nudge between the two deletes"
+    assert _count("spending_signals", uid) == 0 and _count("coach_nudges", uid) == 0
 
 
 def test_delete_users_empties_every_user_table():
@@ -41,6 +70,21 @@ def test_delete_users_empties_every_user_table():
     for table in user_tables():
         assert _count(table, uid) == 0, table
     assert _count("users", uid) == 0
+
+
+def test_a_user_with_a_nudged_signal_is_removed_whole():
+    uid = make_user("saver")
+    with get_engine().begin() as c:
+        signal = c.execute(text(
+            "INSERT INTO spending_signals (user_id, signal_type, severity, payload, idempotency_key, consumed_at) "
+            "VALUES (CAST(:u AS UUID), 'anomaly', 'warn', '{}', :k, now()) RETURNING signal_id"),
+            {"u": uid, "k": f"deletion:{uid}"}).scalar()
+        c.execute(text("INSERT INTO coach_nudges (signal_id, user_id, message) VALUES (:s, CAST(:u AS UUID), 'a nudge')"),
+                  {"s": signal, "u": uid})
+        c.execute(text("INSERT INTO coach_nudges (user_id, message) VALUES (CAST(:u AS UUID), 'one whose signal expired')"),
+                  {"u": uid})
+    assert delete_users([uid]) == 1
+    assert _count("spending_signals", uid) == 0 and _count("coach_nudges", uid) == 0
 
 
 def test_deleting_nobody_is_a_no_op():

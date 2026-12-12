@@ -38,6 +38,16 @@ def _user_id_types() -> dict[str, str]:
     return out
 
 
+# Gone through once more when everything else of the user is gone. A nudge
+# may outlive its signal (the reference is ON DELETE SET NULL), so one
+# written between the delete of the nudges and the delete of the signals is
+# not refused, and stayed behind for an account that was gone. Once the
+# signals are gone no nudge can be written for them. The nudges still go
+# first as well: a database that has not had its next boot carries the
+# reference 2.0.1 left, which refuses to delete a signal that has a nudge.
+_ONCE_MORE = ("coach_nudges",)
+
+
 def user_tables() -> list[str]:
     """Every registry table with a user_id column except users, children
     before parents."""
@@ -97,7 +107,8 @@ def delete_users(ids: Sequence[str], *, url: str | None = None, batch: int = 100
 
             while run_transaction(delete_decisions, url=url) >= batch:
                 pass
-        for table, kind in _user_id_types().items():
+        kinds = _user_id_types()
+        for table, kind in [*kinds.items(), *((again, kinds[again]) for again in _ONCE_MORE if again in kinds)]:
             if table not in present:
                 continue
             sql = text(f"DELETE FROM {table} WHERE user_id = ANY(CAST(:ids AS {kind}[])) LIMIT {batch}")

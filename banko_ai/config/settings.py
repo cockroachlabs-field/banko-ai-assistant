@@ -123,6 +123,16 @@ class SettingInfo:
     description: str
 
 
+class SettingsError(ValueError):
+    """A setting this configuration cannot run without is missing. Its text
+    is one plain line, and the CLI prints it as that instead of a traceback."""
+
+
+class SecretKeyRequired(SettingsError, RuntimeError):
+    """SECRET_KEY is missing where a stable one is needed. Also a
+    RuntimeError, which is what it was before it had a name."""
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(case_sensitive=False, extra="ignore", populate_by_name=True)
 
@@ -470,11 +480,11 @@ class Settings(BaseSettings):
     def validate(self) -> None:  # type: ignore[override]
         """Startup checks. Same behavior as before v2."""
         if not self.database_url:
-            raise ValueError("DATABASE_URL is required")
+            raise SettingsError("DATABASE_URL is required")
         if not self.secret_key:
             running_under_gunicorn = "gunicorn" in os.environ.get("SERVER_SOFTWARE", "").lower()
             if self.flask_env.lower() == "production" or running_under_gunicorn:
-                raise RuntimeError(
+                raise SecretKeyRequired(
                     "SECRET_KEY must be set in production. Multi-worker deployments need a stable "
                     "secret so Flask session cookies validate across workers. Set SECRET_KEY "
                     "(for example `export SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex(32))')`).")
@@ -484,11 +494,11 @@ class Settings(BaseSettings):
             print("Warning: OPENAI_API_KEY not provided. AI features will be limited.")
         elif self.ai_service == "aws":
             if not (self.aws_access_key_id and self.aws_secret_access_key) and not self.aws_profile:
-                raise ValueError("AWS requires either (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY) or AWS_PROFILE")
+                raise SettingsError("AWS requires either (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY) or AWS_PROFILE")
         elif self.ai_service == "watsonx" and not self.watsonx_api_key:
             print("Warning: WATSONX_API_KEY not provided. AI features will be limited.")
         elif self.ai_service == "gemini" and not self.google_project_id:
-            raise ValueError("GOOGLE_PROJECT_ID is required for Gemini service")
+            raise SettingsError("GOOGLE_PROJECT_ID is required for Gemini service")
 
     def describe(self) -> list[SettingInfo]:
         """Every setting, its effective value (secrets masked) and its source."""
