@@ -233,6 +233,16 @@ def test_an_app_sets_its_emptied_database_up_again(monkeypatch):
         assert not caches.merchants_of(someone, 1, scratch)("starbucks") and len(reads) == 1
         assert not caches.merchants_of(someone, 1, scratch)("starbucks") and len(reads) == 1
 
+        # What the coach gave up on, it gave up on in this database.
+        from banko_ai.coach.handler import SignalHandler
+        from banko_ai.coach.signals import Signal
+        coach = SignalHandler(coach=None, emitter=None, database_url=scratch)
+        app._coach_handler = coach
+        stuck = Signal.from_dict({"signal_id": str(uuid.uuid4()), "user_id": someone, "signal_type": "anomaly",
+                                  "severity": "warn", "payload": {}, "idempotency_key": "welcome:someone"})
+        coach._count_failure(stuck, final=True)
+        assert coach.given_up(stuck)
+
         from sqlalchemy.exc import ProgrammingError
 
         from banko_ai.web import app as app_module
@@ -266,6 +276,7 @@ def test_an_app_sets_its_emptied_database_up_again(monkeypatch):
         assert schema_state(scratch) == "current"
         # The versions start over with the database, so the merchants kept under them are read again.
         assert not caches.merchants_of(someone, 1, scratch)("starbucks") and len(reads) == 2
+        assert not coach.given_up(stuck), "the same signal in the new database gets its tries"
         with create_engine(scratch).connect() as conn:
             assert {r[0] for r in conn.execute(text("SELECT username FROM users"))} == {"maya", "sam", "riley"}
         assert readiness.wait_for("assistant", 120) and saver.setups == 1   # the checkpoint tables went too
