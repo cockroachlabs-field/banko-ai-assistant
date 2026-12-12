@@ -46,7 +46,10 @@ def _strict(monkeypatch):
         if self.temperature is not None:
             raise RuntimeError(REFUSAL)
         yield ChatGenerationChunk(message=AIMessageChunk(content="O"))
-        yield ChatGenerationChunk(message=AIMessageChunk(content="K"))
+        # The API's last chunk says why the stream ended. langchain-openai 1.8.9
+        # takes a stream from OpenAI's own address that ends without it for one
+        # that was cut off, and raises.
+        yield ChatGenerationChunk(message=AIMessageChunk(content="K", response_metadata={"finish_reason": "stop"}))
 
     monkeypatch.setattr(ChatOpenAI, "_generate", generate)
     monkeypatch.setattr(ChatOpenAI, "_stream", stream)
