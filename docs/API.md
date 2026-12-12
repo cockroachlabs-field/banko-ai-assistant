@@ -31,7 +31,7 @@
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/cdc/signals` | POST | CDC webhook receiver. Body is a CockroachDB changefeed wrapped envelope; requires an `X-Banko-Signature` header (hex HMAC-SHA256 of the raw body with `CDC_WEBHOOK_HMAC_SECRET`). Returns 202 with queued and replayed signal ids |
+| `/api/cdc/signals` | POST | CDC webhook receiver. Body is a CockroachDB changefeed wrapped envelope; requires an `X-Banko-Signature` header (hex HMAC-SHA256 of the raw body with `CDC_WEBHOOK_HMAC_SECRET`). Returns 202 with queued and replayed signal ids, 200 when every signal was a replay or the envelope held none, 400 for a body that is not an envelope or a row that is not a signal, and 503 (`unavailable`) when a signal could not be stored or handed to the coach: send the envelope again |
 | `/api/coach/nudges` | GET | Recent nudges for the current persona (`?limit=N`) |
 | `/api/coach/nudges/<nudge_id>` | GET | One nudge with its tool trace (the evidence panel) |
 | `/api/coach/chat` | POST | Conversational coach; JSON body `{"message": ..., "nudge_id": ...}`, where `nudge_id` (optional) is the nudge the question follows up on. It answers for the signed-in user, or the default persona without a session |

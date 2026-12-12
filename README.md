@@ -239,11 +239,22 @@ bills, goals, transfers with idempotency keys), scoped to the signed-in
 user. `/api/health`, `/api/health/live` and `/api/health/ready` report the
 app's state. Routes and examples are in [`docs/API.md`](https://github.com/cockroachlabs-field/banko-ai-assistant/blob/main/docs/API.md).
 
-## Upgrading from 2.0.0
+## Upgrading from 2.0.0 or 2.0.1
 
-- Point 2.0.1 at the same database. The first boot drops three indexes on
-  `expenses` that held every user's rows and that nothing read; it takes
-  seconds.
+- Point 2.0.2 at the same database. The first boot drops three indexes on
+  `expenses` that held every user's rows and that nothing read, and lets a
+  spending signal be deleted while its nudge is kept (the 30 day TTL on
+  signals used to fail on every signal that had a nudge). Both take seconds.
+- With the Kafka transport on, 2.0.0 and 2.0.1 logged a traceback and
+  paused the coach for up to 30 seconds whenever a signal row was deleted.
+  2.0.2 passes deleted rows over. A consumer group that has no committed
+  position now reads the topic from its start; it used to start at the end
+  and miss the first signal after a fresh start. A signal on the topic that
+  was handled costs nothing there, one that never was gets its nudge (two
+  model calls). A group that has a position goes on from it.
+- A sender that posts to `/api/cdc/signals` should send the envelope again
+  on a 503. Banko now answers 503 when it could not store a signal; it used
+  to answer 202 and the signal was lost.
 - The answer cache replays an answer for the same question. In 2.0.0 a
   similar question was enough; `CACHE_MATCH=similar`, or the choice on the
   Settings page, allows that again for the first question of a
