@@ -22,6 +22,16 @@ if [ -z "${SECRET_KEY:-}" ]; then
     echo ""
 fi
 
+# A setting the app cannot start without (no GOOGLE_PROJECT_ID for
+# AI_SERVICE=gemini, no AWS credentials for aws) is said here, in one line.
+# Left to gunicorn it comes as a worker's traceback with the reason at its
+# end. Only before the app itself: any other command is run as given.
+case "$*" in
+    *gunicorn*)
+        banko-ai config > /dev/null || exit 1
+        ;;
+esac
+
 echo "🚀 Starting Banko AI Assistant..."
 echo ""
 

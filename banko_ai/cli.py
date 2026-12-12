@@ -7,7 +7,7 @@ This module provides CLI commands for running the application and managing data.
 
 import click
 
-from .config.settings import get_config, set_config
+from .config.settings import SettingsError, get_config, set_config
 from .db.engine import mask_url
 from .load_cli import load as load_group
 
@@ -370,9 +370,16 @@ def clear_demo_users(yes):
 cli.add_command(load_group)
 
 
-def main():
-    """Main CLI entry point."""
-    cli()
+def main(args=None):
+    """Main CLI entry point. A setting the configuration cannot run without
+    (GOOGLE_PROJECT_ID for Gemini, credentials for AWS, SECRET_KEY in
+    production) is said in one line; it used to be a traceback out of the
+    settings loader, from every command, doctor included."""
+    try:
+        cli(args)
+    except SettingsError as missing:
+        click.echo(f"banko-ai: {missing}", err=True)
+        raise SystemExit(1) from None
 
 
 if __name__ == '__main__':
