@@ -769,3 +769,174 @@ def test_reads_name_the_home_region_only_when_that_is_safe_and_useful(monkeypatc
     assert R.read_region("u3", None) is None    # no home region
     monkeypatch.setattr(R, "money_tables_regional", lambda url: False)
     assert R.read_region("u1", None) is None
+
+
+# --- a signal goes while its nudge is still kept ---------------------------
+# Signals are kept 30 days and nudges 90, and a nudge points at its signal.
+# The reference used to forbid deleting a signal that had a nudge, which is
+# what row-level TTL does on day 30: the job failed on the first such row,
+# every run, and no signal with a nudge ever expired. Seen on a real
+# database: "delete on table spending_signals violates foreign key
+# constraint coach_nudges_signal_id_fkey".
+
+_NUDGE_FK = "coach_nudges_signal_id_fkey"
+_SIGNAL_USER = "00000000-0000-0000-0000-00000000051a"
+
+
+def _nudge_rule(url: str) -> list[tuple[str, str]]:
+    """Every reference from coach_nudges to spending_signals: its name and
+    what a delete does ('a' forbids it, 'n' sets the reference to null)."""
+    with get_engine(url).connect() as conn:
+        return [(str(name), str(action)) for name, action in conn.execute(text(
+            "SELECT c.conname, c.confdeltype FROM pg_constraint AS c "
+            "JOIN pg_class AS child ON child.oid = c.conrelid JOIN pg_class AS parent ON parent.oid = c.confrelid "
+            "WHERE c.contype = 'f' AND child.relname = 'coach_nudges' AND parent.relname = 'spending_signals'"))]
+
+
+def _a_signal_with_its_nudge(url: str, key: str = "expiry-1") -> tuple[str, str]:
+    with get_engine(url).begin() as conn:
+        signal = conn.execute(text(
+            "INSERT INTO spending_signals (user_id, signal_type, severity, payload, idempotency_key, consumed_at) "
+            "VALUES (:u, 'budget_threshold', 'warn', '{}', :k, now()) RETURNING signal_id"),
+            {"u": _SIGNAL_USER, "k": key}).scalar()
+        nudge = conn.execute(text(
+            "INSERT INTO coach_nudges (signal_id, user_id, message) VALUES (:s, :u, 'a nudge') RETURNING nudge_id"),
+            {"s": signal, "u": _SIGNAL_USER}).scalar()
+    return str(signal), str(nudge)
+
+
+def _delete_signal(url: str, signal: str) -> None:
+    with get_engine(url).begin() as conn:
+        conn.execute(text("DELETE FROM spending_signals WHERE signal_id = :s"), {"s": signal})
+
+
+def _signal_of(url: str, nudge: str):
+    with get_engine(url).connect() as conn:
+        return conn.execute(text("SELECT signal_id, message FROM coach_nudges WHERE nudge_id = :n"),
+                            {"n": nudge}).fetchone()
+
+
+def test_the_registry_lets_a_signal_go_before_its_nudge():
+    for topo in (PLAIN, REGIONAL):
+        assert "signal_id UUID REFERENCES spending_signals(signal_id) ON DELETE SET NULL" in _sql(topo)["coach_nudges"]
+
+
+def test_a_signal_can_be_deleted_while_its_nudge_stays(scratch_url):
+    S.ensure_schema(scratch_url)
+    assert _nudge_rule(scratch_url) == [(_NUDGE_FK, "n")]
+    signal, nudge = _a_signal_with_its_nudge(scratch_url)
+    _delete_signal(scratch_url, signal)             # what row-level TTL does on day 30
+    row = _signal_of(scratch_url, nudge)
+    assert row is not None and row[0] is None and row[1] == "a nudge"
+
+
+def test_a_nudge_still_cannot_be_written_for_a_signal_that_is_gone(scratch_url):
+    """The Kafka consumer leans on this: a signal deleted while its nudge was
+    being written must not leave a nudge behind for a deleted account."""
+    from sqlalchemy.exc import IntegrityError
+    S.ensure_schema(scratch_url)
+    with pytest.raises(IntegrityError), get_engine(scratch_url).begin() as conn:
+        conn.execute(text("INSERT INTO coach_nudges (signal_id, user_id, message) "
+                          "VALUES (gen_random_uuid(), :u, 'orphan')"), {"u": _SIGNAL_USER})
+
+
+def _as_2_0_1_left_the_reference(url: str) -> tuple[str, str]:
+    """A database 2.0.1 set up: the reference forbids the delete, a signal
+    with its nudge is in it, and the fingerprint is that release's."""
+    S.ensure_schema(url)
+    with get_engine(url).connect() as conn:
+        conn.execution_options(isolation_level="AUTOCOMMIT")
+        conn.execute(text(f"ALTER TABLE coach_nudges DROP CONSTRAINT {_NUDGE_FK}"))
+        conn.execute(text(f"ALTER TABLE coach_nudges ADD CONSTRAINT {_NUDGE_FK} FOREIGN KEY (signal_id) "
+                          "REFERENCES spending_signals (signal_id)"))
+        stored = json.loads(conn.execute(text("SELECT value FROM banko_meta WHERE key = 'schema_fingerprint'")).scalar())
+        stored["fingerprint"] = "the-release-before"
+        conn.execute(text("UPDATE banko_meta SET value = :v WHERE key = 'schema_fingerprint'"), {"v": json.dumps(stored)})
+    return _a_signal_with_its_nudge(url)
+
+
+def test_a_user_is_removed_whole_from_a_database_that_has_not_had_its_next_boot(scratch_url):
+    """`banko-ai clear-demo-users` runs no schema step, and neither does a
+    boot whose schema step failed. With a user's signals deleted before
+    their nudges, the reference 2.0.1 left refused the delete for anyone who
+    has a nudge, and everyone who signed up has one: by then their accounts
+    and conversations were gone, their purchases and the account itself
+    still there."""
+    from banko_ai.services.users import delete_users
+    _as_2_0_1_left_the_reference(scratch_url)
+    assert _nudge_rule(scratch_url) == [(_NUDGE_FK, "a")]
+    delete_users([_SIGNAL_USER], url=scratch_url)
+    with get_engine(scratch_url).connect() as conn:
+        left = conn.execute(text(
+            "SELECT (SELECT count(*) FROM spending_signals WHERE user_id = :u), "
+            "(SELECT count(*) FROM coach_nudges WHERE user_id = :u)"), {"u": _SIGNAL_USER}).fetchone()
+    assert tuple(left) == (0, 0)
+
+
+def test_a_database_from_before_lets_signals_go_after_its_next_boot(scratch_url):
+    from sqlalchemy.exc import IntegrityError
+    signal, nudge = _as_2_0_1_left_the_reference(scratch_url)
+    assert _nudge_rule(scratch_url) == [(_NUDGE_FK, "a")]
+    with pytest.raises(IntegrityError):
+        _delete_signal(scratch_url, signal)         # as 2.0.1 had it: this is the failing TTL job
+    assert S.schema_state(scratch_url) == "outdated"
+    assert S.ensure_schema(scratch_url).changed
+    assert _nudge_rule(scratch_url) == [(_NUDGE_FK, "n")]
+    assert str(_signal_of(scratch_url, nudge)[0]) == signal, "the upgrade keeps every nudge with its signal"
+    _delete_signal(scratch_url, signal)
+    assert _signal_of(scratch_url, nudge)[0] is None
+    with get_engine(scratch_url).connect() as conn:
+        assert S._nudge_signal_upgrade(conn, PLAIN) == []    # nothing left for the next upgrade to do
+    assert not S.ensure_schema(scratch_url).changed
+
+
+def test_an_upgrade_that_stopped_between_its_two_statements_is_finished(scratch_url):
+    """The old reference is dropped and the new one added. A boot that died
+    in between leaves none, and the next one has to add it."""
+    _as_2_0_1_left_the_reference(scratch_url)
+    with get_engine(scratch_url).connect() as conn:
+        conn.execution_options(isolation_level="AUTOCOMMIT")
+        conn.execute(text(f"ALTER TABLE coach_nudges DROP CONSTRAINT {_NUDGE_FK}"))
+    assert _nudge_rule(scratch_url) == []
+    assert S.ensure_schema(scratch_url).changed
+    assert _nudge_rule(scratch_url) == [(_NUDGE_FK, "n")]
+
+
+def test_a_nudge_whose_signal_went_while_nothing_held_it_does_not_stop_the_boot(scratch_url):
+    """Between the two statements nothing holds a nudge to its signal. A
+    signal deleted then (a removed user, a day back on the release before)
+    leaves a nudge that points nowhere. The reference cannot be added over
+    such a row, and the schema step would fail on every boot from then on."""
+    signal, nudge = _as_2_0_1_left_the_reference(scratch_url)
+    kept_signal, kept_nudge = _a_signal_with_its_nudge(scratch_url, key="expiry-kept")
+    with get_engine(scratch_url).connect() as conn:
+        conn.execution_options(isolation_level="AUTOCOMMIT")
+        conn.execute(text(f"ALTER TABLE coach_nudges DROP CONSTRAINT {_NUDGE_FK}"))
+    _delete_signal(scratch_url, signal)
+    assert str(_signal_of(scratch_url, nudge)[0]) == signal, "the nudge points at a signal that is gone"
+    assert S.ensure_schema(scratch_url).changed
+    assert _nudge_rule(scratch_url) == [(_NUDGE_FK, "n")]
+    assert _signal_of(scratch_url, nudge)[0] is None
+    assert str(_signal_of(scratch_url, kept_nudge)[0]) == kept_signal, "a nudge whose signal is there keeps it"
+    assert not S.ensure_schema(scratch_url).changed
+
+
+@pytest.mark.skipif(not MR_URL, reason="BANKO_TEST_MR_URL not set")
+def test_a_multi_region_database_from_before_lets_signals_go_too():
+    name = "banko_nudge_rule_mr_test"
+    url = _scratch(MR_URL, name)
+    try:
+        signal, nudge = _as_2_0_1_left_the_reference(url)
+        with get_engine(url).connect() as conn:
+            assert conn.execute(text("SELECT locality FROM [SHOW TABLES] WHERE table_name = 'coach_nudges'")
+                                ).scalar() == "REGIONAL BY ROW"
+        assert _nudge_rule(url) == [(_NUDGE_FK, "a")]
+        started = time.monotonic()
+        assert S.ensure_schema(url).changed
+        print(f"registry applied again on a multi-region database in {time.monotonic() - started:.1f}s")
+        assert _nudge_rule(url) == [(_NUDGE_FK, "n")]
+        _delete_signal(url, signal)
+        assert _signal_of(url, nudge)[0] is None
+        assert not S.ensure_schema(url).changed
+    finally:
+        _drop(MR_URL, name)

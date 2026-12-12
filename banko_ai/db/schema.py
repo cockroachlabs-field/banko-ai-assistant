@@ -320,7 +320,9 @@ def tables() -> tuple[Table, ...]:
             options=f"WITH (ttl_expire_after = '{cfg.coach_signal_ttl_days} days')"),
         Table("coach_nudges", _c(
             ("nudge_id", "UUID NOT NULL DEFAULT gen_random_uuid()"),
-            ("signal_id", "UUID REFERENCES spending_signals(signal_id)"),
+            # A nudge is kept longer than its signal (90 days against 30), so
+            # the signal has to be able to go first: see _nudge_signal_upgrade.
+            ("signal_id", "UUID REFERENCES spending_signals(signal_id) ON DELETE SET NULL"),
             ("user_id", "UUID NOT NULL"),
             ("message", "STRING NOT NULL"),
             ("tool_trace", "JSONB"),
@@ -650,8 +652,47 @@ def _dropped_index_upgrade(conn: Connection, topo: Topology) -> list[str]:
     return [f"DROP INDEX {table}@{name}" for table, name in DROPPED_INDEXES if (table, name) in have]
 
 
+NUDGE_SIGNAL_KEY = "coach_nudges_signal_id_fkey"
+
+
+def _nudge_signal_upgrade(conn: Connection, topo: Topology) -> list[str]:
+    """A nudge points at the signal that raised it, and until 2.0.2 that
+    reference forbade deleting a signal that had a nudge. Signals expire
+    after 30 days and nudges after 90, so on day 30 the row-level TTL job on
+    spending_signals met a signal it was not allowed to delete and failed,
+    on every run, and no signal with a nudge ever expired. The reference is
+    made again with ON DELETE SET NULL: the signal goes, the nudge stays and
+    reads as one with no signal behind it, which every reader of nudges
+    already allows for. It is still a reference, so a nudge cannot be
+    written for a signal that is gone. A boot that stopped between the two
+    statements leaves no reference at all, and the next one adds it. While
+    there is none, nothing holds a nudge to its signal, and a signal deleted
+    then leaves a nudge pointing at nothing: the reference cannot be added
+    over such a row (the schema step would fail on every boot from then on),
+    so those nudges are set to what the reference would have set them to."""
+    have = conn.execute(text(
+        "SELECT c.conname, c.confdeltype FROM pg_constraint AS c "
+        "JOIN pg_class AS child ON child.oid = c.conrelid JOIN pg_namespace AS n ON n.oid = child.relnamespace "
+        "JOIN pg_class AS parent ON parent.oid = c.confrelid "
+        "WHERE c.contype = 'f' AND n.nspname = 'public' AND child.relname = 'coach_nudges' "
+        "AND parent.relname = 'spending_signals' ORDER BY c.conname")).fetchall()
+    tables_there = {str(r[0]) for r in conn.execute(text(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' "
+        "AND table_name IN ('coach_nudges', 'spending_signals')")).fetchall()}
+    if tables_there != {"coach_nudges", "spending_signals"}:
+        return []
+    out = [f'ALTER TABLE coach_nudges DROP CONSTRAINT "{name}"' for name, action in have if str(action) != "n"]
+    if not any(str(action) == "n" for _, action in have):
+        out.append("UPDATE coach_nudges SET signal_id = NULL WHERE signal_id IS NOT NULL AND NOT EXISTS "
+                   "(SELECT 1 FROM spending_signals AS s WHERE s.signal_id = coach_nudges.signal_id)")
+        out.append(f"ALTER TABLE coach_nudges ADD CONSTRAINT {NUDGE_SIGNAL_KEY} FOREIGN KEY (signal_id) "
+                   "REFERENCES spending_signals (signal_id) ON DELETE SET NULL")
+    return out
+
+
 UPGRADES: tuple[Upgrade, ...] = (_naive_timestamp_upgrade, _users_ttl_upgrade, _ttl_drift_upgrade,
-                                 _scoped_transfer_key_upgrade, _vector_ops_upgrade, _dropped_index_upgrade)
+                                 _scoped_transfer_key_upgrade, _vector_ops_upgrade, _dropped_index_upgrade,
+                                 _nudge_signal_upgrade)
 
 
 @dataclass
