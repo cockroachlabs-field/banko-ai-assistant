@@ -307,3 +307,14 @@ def test_a_single_node_started_here_is_cockroachdb_26_4_2():
     for compose in ("docker-compose.yml", "docker-compose.airgap.yml"):
         assert "cockroachdb/cockroach:${COCKROACHDB_VERSION:-v26.4.2}" in (root / compose).read_text(), compose
     assert "cockroachdb/cockroach:v26.4.2" in (root / "docs" / "DOCKER.md").read_text()
+
+
+def test_connect_takes_the_connector_back_soon_after_a_broker_outage():
+    """Measured on this stack: after a broker outage of three minutes the
+    Connect worker joined its group again and then held the connector back
+    for five more, Connect's default for a worker that may yet return, and
+    no signal reached banko meanwhile. With the delay at ten seconds the row
+    inserted during the outage arrived 53 s after the broker was started."""
+    import yaml
+    connect = yaml.safe_load((SCRIPT_DIR / "docker-compose.cdc.yml").read_text())["services"]["connect"]
+    assert connect["environment"]["CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS"] == "10000"

@@ -55,6 +55,12 @@ services:
       VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       KEY_CONVERTER_SCHEMAS_ENABLE: "false"
       VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      # After a broker outage the worker joins its group again as a new
+      # member, and Connect then holds the connector back for this long in
+      # case the member it had comes back: five minutes by default, which
+      # is five minutes without a nudge. There is one worker here and
+      # nobody to wait for. (scheduled.rebalance.max.delay.ms)
+      CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS: "10000"
     volumes:
       - ./connect-plugins:/kafka/connect/debezium-connector-cockroachdb
     extra_hosts:
